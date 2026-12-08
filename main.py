@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, date, timedelta
 
 from browser import iniciar_driver, login, nueva_session
-from scrapers.estado_cia import scrape_estado_cia
+from scrapers.estado_cia import scrape_estado_cia, turno_actual
 from scrapers.partes_cia import scrape_partes_cia, dias_pendientes
 from db import conn
 from scrapers.asistencia_mensual import scrape_asistencia_mensual, mes_cargado
@@ -14,8 +14,14 @@ import json
 class _Health(BaseHTTPRequestHandler):
     def do_GET(self):
         # /unidades: estado en vivo de las unidades (lo consume Alerta 116, sin abrir otra sesión)
+        datos = None
         if self.path.startswith("/unidades"):
-            cuerpo = json.dumps(estado_unidades(), ensure_ascii=False).encode("utf-8")
+            datos = estado_unidades()
+        elif self.path.startswith("/turno"):
+            # Quién está de turno en la compañía; solo se publica a esta PC (127.0.0.1)
+            datos = turno_actual()
+        if datos is not None:
+            cuerpo = json.dumps(datos, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()

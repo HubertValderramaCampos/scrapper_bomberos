@@ -1,4 +1,5 @@
 import re
+import threading
 from datetime import datetime
 from bs4 import BeautifulSoup
 
@@ -7,6 +8,26 @@ from scrapers.estado_sgo import obtener_disponibilidad_sgo
 
 URL       = "https://www.bomberosperu.gob.pe/extranet/DEPA/CEEM/EstadoCia/CEEMCiaLis.asp"
 CODIGO_CIA = "31501980006"
+
+# Último turno leído, en memoria: lo sirve /turno (lo consume Alerta 116 sin abrir otra sesión).
+_lock_turno = threading.Lock()
+_turno = {"actualizado": None, "estado_general": None, "personal": [], "unidades": []}
+
+def turno_actual():
+    with _lock_turno:
+        return dict(_turno)
+
+def _separar_nombre(nombre_raw):
+    """'Tnte MEZA MOSCOSO,Hector Anderson (30)' -> ('Tnte', 'MEZA MOSCOSO', 'Hector Anderson')."""
+    nombre = re.sub(r"\s*\(\d*\)\s*$", "", nombre_raw).strip()
+    nombre = re.sub(r"\s+", " ", nombre)
+    if "," not in nombre:
+        return None, nombre, ""
+    izq, nombres = nombre.split(",", 1)
+    palabras = izq.strip().split(" ", 1)
+    if len(palabras) == 2:
+        return palabras[0], palabras[1].strip(), nombres.strip()
+    return None, izq.strip(), nombres.strip()
 
 def parse_fecha(texto):
     # El portal escribe "22/11/2026 08:09:10 a.m."; %p solo entiende AM/PM.
@@ -156,6 +177,7 @@ def scrape_estado_cia(session, driver=None):
 
         # Tabla 2: vehículos propios
         sin_personal = []
+        unidades_mem = []
         for fila in tablas[1].find_all("tr")[2:]:
             inputs = fila.find_all("input")
             if len(inputs) < 7:
@@ -173,6 +195,7 @@ def scrape_estado_cia(session, driver=None):
             if estado_v == "EN BASE" and not motivo_v and disponibilidad_sgo.get(cod_v) == "NO_DISPONIBLE":
                 motivo_v = "SIN PERSONAL"
                 sin_personal.append(cod_v)
+            unidades_mem.append({"codigo": cod_v, "tipo": tipo_v, "estado": estado_v, "motivo": motivo_v})
             try:
                 cur.execute("""
                     INSERT INTO vehiculo (codigo, tipo, estado, motivo)
@@ -193,6 +216,7 @@ def scrape_estado_cia(session, driver=None):
 
         # Tabla 4: asistencia de turno
         bomberos_en_turno = set()
+        personal_mem = []
         if len(tablas) >= 4:
             for fila in tablas[3].find_all("tr")[2:]:
                 tds = fila.find_all("td")
@@ -208,6 +232,16 @@ def scrape_estado_cia(session, driver=None):
                 es_appa    = "X" in tds[7].get_text()
                 es_map     = "X" in tds[8].get_text()
                 es_brec    = "X" in tds[9].get_text()
+
+                grado, apellidos_p, nombres_p = _separar_nombre(nombre_raw)
+                funciones = [f for f, x in (("al mando", es_mando), ("piloto", es_piloto),
+                             ("médico", es_medico), ("APPA", es_appa), ("MAP", es_map),
+                             ("BREC", es_brec)) if x]
+                personal_mem.append({
+                    "grado": grado, "apellidos": apellidos_p, "nombres": nombres_p,
+                    "rentado": tipo_ef == "REN", "hora_ingreso": hora_ing,
+                    "es_piloto": es_piloto, "es_al_mando": es_mando, "funciones": funciones,
+                })
 
                 bombero_id = piloto_rentado_id = None
                 if tipo_ef == "BOM":
@@ -242,6 +276,9 @@ def scrape_estado_cia(session, driver=None):
                 actualizar_estado_bombero(cur, bid, "franco")
 
         conn.commit()
+        with _lock_turno:
+            _turno.update(actualizado=datetime.now().astimezone().isoformat(timespec="seconds"),
+                          estado_general=estado_general, personal=personal_mem, unidades=unidades_mem)
         extra = f" | sin personal: {', '.join(sin_personal)}" if sin_personal else ""
         print(f"[{datetime.now():%H:%M:%S}] Estado CIA — {estado_general} | personal: {personal} | vehículos: {len(tablas[1].find_all('tr'))-2}{extra}")
 
